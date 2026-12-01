@@ -1,0 +1,35 @@
+{
+  "name": "repo-scanner",
+  "build": { "dockerfile": "Dockerfile", "context": "." },
+
+  // repo-scanner 的「上一層」（例如 Open-source/）以唯讀掛到 /workspace：
+  // 掃得到旁邊的專案（scan /workspace/ARTEX），但容器改不了它們。
+  "workspaceMount": "source=${localWorkspaceFolder}/..,target=/workspace,type=bind,readonly",
+  "workspaceFolder": "/workspace/${localWorkspaceFolderBasename}",
+  "mounts": [
+    // clone 下來的陌生 repo 放在 docker volume，不落在 Mac 磁碟上
+    "source=repo-scanner-repos,target=/scan,type=volume",
+    // 只有報告資料夾是可寫的
+    "source=${localWorkspaceFolder}/scan-reports,target=/reports,type=bind"
+  ],
+  "initializeCommand": "mkdir -p scan-reports",
+
+  "remoteUser": "scanner",
+  "runArgs": ["--cap-drop=ALL", "--security-opt=no-new-privileges"],
+
+  // 不把 Mac 的 SSH agent / git 帳密帶進容器：陌生 repo 拿不到你的金鑰
+  "remoteEnv": { "SSH_AUTH_SOCK": "", "GIT_ASKPASS": "" },
+
+  "customizations": {
+    "vscode": {
+      "settings": {
+        "git.autoRepositoryDetection": false,
+        "git.openRepositoryInParentFolders": "never",
+        "task.allowAutomaticTasks": "off",
+        "terminal.integrated.defaultProfile.linux": "bash"
+      },
+      "extensions": []
+    }
+  },
+  "postAttachCommand": "echo '用法：scan <git網址 | /workspace/資料夾> [--deps] [--semgrep] [--all]'"
+}

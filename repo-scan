@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# 不開 VS Code、直接在終端機掃描（跟 Dev Container 用同一個映像與同樣的隔離設定）
+#
+#   ./repo-scan https://github.com/someone/project
+#   ./repo-scan ~/code/myproject     # 掃本機資料夾（唯讀掛進容器）
+#   ./repo-scan ARTEX --all          # 相對路徑：先找目前目錄，再找 repo-scanner 的上一層
+#   ./repo-scan --list               # 列出 volume 裡還留著的 clone 與大小
+#   ./repo-scan --clean <名稱>       # 刪掉某個 clone（例如 career-ops）
+#   ./repo-scan --clean              # 刪掉全部 clone
+#   ./repo-scan --shell              # 進入掃描容器自己操作
+#   ./repo-scan --rebuild            # 重建映像（改了 .devcontainer/ 之後）
+#
+# 每次掃描前會自動刪掉超過 PRUNE_DAYS 天（預設 7）的 clone，避免 volume 越存越多。
+set -euo pipefail
+root="$(cd "$(dirname "$0")" && pwd)"
+img=repo-scanner:local
+prune_days="${PRUNE_DAYS:-7}"
+
+if [ "${1:-}" = "--rebuild" ] || ! docker image inspect "$img" >/dev/null 2>&1; then
+  docker build -t "$img" "$root/.devcontainer"
+  [ "${1:-}" = "--rebuild" ] && exit 0
+fi
+mkdir -p "$root/scan-reports"
+
+# 只掛 clone 用的 volume，做清理／列出用
+vol() { docker run --rm --cap-drop=ALL --security-opt=no-new-privileges \
+          -v repo-scanner-repos:/scan "$img" sh -c "$1" sh "${@:2}"; }
+
+case "${1:-}" in
+  --list)
+    vol 'cd /scan/repos && { ls -A | grep -q . || { echo "（沒有 clone）"; exit 0; }; du -sh -- */ ; echo; du -sh /scan/repos; }'
+    exit 0 ;;
+  --clean)
+    if [ -n "${2:-}" ]; then
+      case "$2" in */*|.|..) echo "名稱不合法：$2" >&2; exit 1 ;; esac
+      vol 'if [ -d "/scan/repos/$1" ]; then rm -rf -- "/scan/repos/$1" && echo "已刪除 $1"; else echo "沒有這個 clone：$1"; fi' "$2"
+    else
+      vol 'rm -rf /scan/repos/* /scan/repos/.[!.]* 2>/dev/null; echo "已刪除全部 clone"'
+    fi
+    exit 0 ;;
+  --shell) ;;
+  *)
+    # 自動清理超過 N 天的舊 clone
+    vol 'find /scan/repos -mindepth 1 -maxdepth 1 -type d -mtime +"$1" -print -exec rm -rf {} + 2>/dev/null \
+           | sed "s|^/scan/repos/|[*] 自動清理舊 clone：|"' "$prune_days" || true ;;
+esac
+
+args=("$@")
+# 本機資料夾 → 只把「那一個資料夾」唯讀掛到容器的 /workspace/<名稱>
+# 相對路徑先找目前目錄，找不到再找 repo-scanner 的上一層（例如 Open-source/ARTEX）
+mounts=()
+if [ ${#args[@]} -gt 0 ] && [ "${args[0]}" != "--shell" ] && [[ ! "${args[0]}" =~ ^(https?://|git@|ssh://) ]]; then
+  src=""
+  for cand in "${args[0]}" "$root/../${args[0]}"; do
+    [ -d "$cand" ] && { src="$(cd "$cand" && pwd -P)"; break; }
+  done
+  if [ -n "$src" ]; then
+    mounts=(-v "$src:/workspace/$(basename "$src"):ro")
+    args[0]="/workspace/$(basename "$src")"
+  fi
+fi
+
+tty=(-i); [ -t 0 ] && [ -t 1 ] && tty=(-it)
+run=(docker run --rm "${tty[@]}"
+  --cap-drop=ALL --security-opt=no-new-privileges
+  ${mounts[@]+"${mounts[@]}"}
+  -v repo-scanner-repos:/scan
+  -v "$root/scan-reports:/reports"
+  "$img")
+
+if [ "${1:-}" = "--shell" ]; then exec "${run[@]}" bash; fi
+exec "${run[@]}" scan "${args[@]}"
